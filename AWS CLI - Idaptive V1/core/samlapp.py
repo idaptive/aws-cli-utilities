@@ -56,8 +56,6 @@ def handle_app_click(session, appkey, version, environment, proxy, user_agent=No
 def call_app(session, appkey, version, environment, proxy, user_agent=None):
     response = handle_app_click(session, appkey, version, environment, proxy, user_agent)
     html_response = HtmlResponse(response.text)
-    logging.info("------------------- App Response ----------------")
-    logging.info(html_response)
     encoded_saml = html_response.get_saml()
     if (encoded_saml == ''):
         error_title, error_text = html_response.get_error()
@@ -112,7 +110,6 @@ def _normalize_eusc_arn(arn):
 
 def extract_roles(encoded_saml):
     decoded_saml = base64.b64decode(encoded_saml)
-    logging.info(decoded_saml)
     root = ET.fromstring(decoded_saml)
     acs_url = _extract_saml_acs_url(root)
     is_eusc_acs = _is_eusc_acs_url(acs_url)
