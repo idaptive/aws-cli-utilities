@@ -14,6 +14,7 @@
 
 from core import restclient, auth
 from core.htmlresponse import HtmlResponse
+from core.htmlparser import AppErrorHtmlParser
 import base64
 import xml.etree.ElementTree as ET
 import sys
@@ -28,14 +29,12 @@ from core.authresponse import AuthResponse
 from colorama import Fore, Style
 
 
-def handle_app_click(session, appkey, version, environment, proxy, user_agent=None):
+def handle_app_click(session, appkey, version, environment, proxy):
     method = "/uprest/handleAppClick?appkey=" + appkey
     body = {}
     headers = {}
     session_token = "Bearer "+session.session_token
     headers['Authorization'] = session_token
-    if user_agent:
-        headers['User-Agent'] = user_agent
     response = restclient.call_rest_post(session.endpoint, method, body, headers, environment.get_certpath(), proxy, environment.get_debug())
     logging.info("Call App Response URL : " + response.url)
     if ('elevate' in response.url):
@@ -53,119 +52,128 @@ def handle_app_click(session, appkey, version, environment, proxy, user_agent=No
         logging.info("Call App Response URL - After Elevate : " + response.url)
     return response
 
-def call_app(session, appkey, version, environment, proxy, user_agent=None):
-    response = handle_app_click(session, appkey, version, environment, proxy, user_agent)
+# (text found in the server message, hint to show). Checked in order against the lower-cased message.
+_APP_ERROR_HINTS = [
+    (("have permission", "not authorized", "access denied", "not allowed"),
+     "You may not be assigned to this application, or an access policy is blocking you."),
+    (("not found", "does not exist", "no longer", "deleted", "removed"),
+     "The application may have been removed or is no longer available."),
+    (("disabled", "inactive", "not active"),
+     "The application may be disabled."),
+    (("policy",),
+     "An access policy appears to be blocking this launch."),
+    (("mfa", "multi-factor", "authentication", "challenge"),
+     "Additional authentication may be required by policy."),
+]
+
+
+def _describe_app_failure(response):
+    """
+    Work out why handleAppClick did not return a SAML response, based on what the server
+    actually sent.  Returns (headline, detail_lines, hint).
+    """
+    # 1. CyberArk "Unable to Launch Application" error page
+    parser = AppErrorHtmlParser()
+    try:
+        parser.feed(response.text or '')
+    except Exception:
+        logging.exception("Could not parse the app error page")
+    err = parser.get_error()
+    if err.get('title') or err.get('text'):
+        message = err.get('text', '')
+        details = err.get('details', '')
+        lines = [message] if message else []
+        if details and 'no additional diagnostic information' not in details.lower():
+            lines.append("Details: " + details)
+        hint = None
+        lowered = (message + ' ' + details).lower()
+        for needles, text in _APP_ERROR_HINTS:
+            if any(n in lowered for n in needles):
+                hint = text
+                break
+        return err.get('title', 'Unable to launch the application'), lines, hint
+
+    # 2. JSON error body
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+    if isinstance(body, dict):
+        result = body.get('Result')
+        message = body.get('Message') or body.get('ErrorMessage') or body.get('error_description') or body.get('error')
+        if not message and isinstance(result, dict):
+            message = result.get('Message') or result.get('ErrorMessage') or result.get('Error')
+        if not message and isinstance(result, str):
+            message = result
+        if message:
+            return "The server rejected the application launch", [str(message)], None
+
+    # 3. HTTP status
+    status = response.status_code
+    if status in (401, 403):
+        return "Access to the application was denied (HTTP %d)" % status, [], \
+            "Your session may have expired or you do not have permission. Please run the utility again."
+    if status == 404:
+        return "Application not found (HTTP 404)", [], "The application may have been removed."
+    if status >= 400:
+        return "The server returned an error (HTTP %d)" % status, [], None
+
+    # 4. Sent back to a login page (session no longer valid)
+    final_url = (response.url or '').lower()
+    if 'login' in final_url or 'standalonelogin' in (response.text or '').lower():
+        return "Your session is no longer valid", [], "Please run the utility again and log in."
+
+    # 5. Success page but no SAML: not a SAML app, or nothing usable in the page
+    return "The application did not return a SAML response", [], \
+        "This may not be a SAML application (e.g. OIDC, WS-Fed or a bookmark), or it is not configured for AWS sign-in."
+
+
+def call_app(session, appkey, version, environment, proxy):
+    response = handle_app_click(session, appkey, version, environment, proxy)
     html_response = HtmlResponse(response.text)
     logging.info("------------------- App Response ----------------")
     logging.info(html_response)
     encoded_saml = html_response.get_saml()
     if (encoded_saml == ''):
-        error_title, error_text = html_response.get_error()
-        logging.info('Did not receive SAML response. Response URL: %s, server error: %s %s',
-        getattr(response, 'url', ''), error_title, error_text)
-        print(Fore.RED + 'Did not receive SAML response from app (' + str(appkey) + ').')
-        if error_title or error_text:
-            print('  Identity returned: ' + ' - '.join(part for part in (error_title, error_text) if part))
-        if getattr(response, 'url', '') and 'handleAppClick' not in response.url:
-            print('  Redirected to: ' + str(response.url))
-        if not (error_title or error_text):
-            print('  Please check aws-cli.log ("Received Response") for the server reply.')
-        print(Style.RESET_ALL)
-        return ''
+        headline, lines, hint = _describe_app_failure(response)
+        logging.info("Did not receive SAML response. HTTP %s, url %s, reason: %s | %s | %s",
+                     response.status_code, response.url, headline, lines, hint)
+        print(Fore.RED + "\nUnable to open the selected application: " + headline + Style.RESET_ALL)
+        for line in lines:
+            print("  " + line)
+        if hint:
+            print(Fore.YELLOW + "  " + hint + Style.RESET_ALL)
+        print("  (See aws-cli.log for the full server response.)")
+        return ''   # the caller shows the app list again
     return encoded_saml
-
-# ---------------------------------------------------------------------------
-# SAML Role attribute URIs per AWS partition.
-# Commercial and aws-eusc SAML federation use https://aws.amazon.com/SAML/Attributes/Role.
-# ---------------------------------------------------------------------------
-_AWS_ROLE_SAML_ATTR_URIS = {
-    'https://aws.amazon.com/SAML/Attributes/Role',            # commercial (aws) & EU Sovereign Cloud (aws-eusc)
-    'https://aws.amazon.com.eusc.gov/SAML/Attributes/Role',   # fallback EUSC attribute URI
-}
-
-
-def _extract_saml_acs_url(root):
-    destination = root.get('Destination')
-    if destination:
-        return destination.strip()
-    for elem in root.iter('{urn:oasis:names:tc:SAML:2.0:assertion}SubjectConfirmationData'):
-        recipient = elem.get('Recipient')
-        if recipient:
-            return recipient.strip()
-    return ''
-
-
-def _is_eusc_acs_url(acs_url):
-    acs_lower = (acs_url or '').lower()
-    return (
-        'amazonaws-eusc.eu' in acs_lower
-        or 'amazonaws.eu' in acs_lower
-        or 'eusc-' in acs_lower
-    )
-
-
-def _normalize_eusc_arn(arn):
-    if arn and arn.startswith('arn:aws:iam::'):
-        return 'arn:aws-eusc:iam::' + arn[len('arn:aws:iam::'):]
-    return arn
-
-
-def extract_roles(encoded_saml):
-    decoded_saml = base64.b64decode(encoded_saml)
-    logging.info(decoded_saml)
-    root = ET.fromstring(decoded_saml)
-    acs_url = _extract_saml_acs_url(root)
-    is_eusc_acs = _is_eusc_acs_url(acs_url)
-
-    awsroles = []
-    for saml2attribute in root.iter('{urn:oasis:names:tc:SAML:2.0:assertion}Attribute'):
-        if (saml2attribute.get('Name') in _AWS_ROLE_SAML_ATTR_URIS):
-            for saml2attributevalue in saml2attribute.iter('{urn:oasis:names:tc:SAML:2.0:assertion}AttributeValue'):
-                if saml2attributevalue.text:
-                    awsroles.append(saml2attributevalue.text.strip())
-
-    allroles = []
-    saml_provider = []
-    eusc_via_universal_idp = False
-    for awsrole in awsroles:
-        chunks = [c.strip() for c in awsrole.split(',') if c.strip()]
-        if len(chunks) < 2:
-            continue
-        if ':saml-provider/' in chunks[0]:
-            provider_arn, role_arn = chunks[0], chunks[1]
-        else:
-            role_arn, provider_arn = chunks[0], chunks[1]
-
-        if is_eusc_acs or ':aws-eusc:' in role_arn or ':aws-eusc:' in provider_arn:
-            role_arn = _normalize_eusc_arn(role_arn)
-            provider_arn = _normalize_eusc_arn(provider_arn)
-
-        # Warn only when an aws-eusc role is federated through a non-EUSC
-        # (commercial Universal IDP) SAML destination.
-        if (':aws-eusc:' in role_arn or ':aws-eusc:' in provider_arn) and not is_eusc_acs:
-            eusc_via_universal_idp = True
-        allroles.append(role_arn)
-        saml_provider.append(provider_arn)
-
-    return allroles, saml_provider, eusc_via_universal_idp
-
 
 def choose_role(encoded_saml, appkey):
     logging.info("Decoding SAML ....")
-    allroles, saml_provider, eusc_via_universal_idp = extract_roles(encoded_saml)
-
-    if len(allroles) == 0:
-        print(Fore.RED + "No AWS roles found in SAML assertion for app: " + str(appkey) + Style.RESET_ALL)
-        return 'q', None
-
-    if eusc_via_universal_idp:
-        print(Fore.YELLOW)
-        print("WARNING: One or more roles belong to the AWS European Sovereign Cloud (aws-eusc).")
-        print("  eusc accounts do NOT federate through 'AWS Universal IDP'.")
-        print("  Please select the dedicated per-account eusc Idira app for this account.")
-        print("  Logging in via Universal IDP will always fail with InvalidIdentityToken.")
-        print(Style.RESET_ALL)
+    decoded_saml = base64.b64decode(encoded_saml)
+    logging.info(decoded_saml)
+    root = ET.fromstring(decoded_saml)
+    awsroles = []
+    for saml2attribute in root.iter('{urn:oasis:names:tc:SAML:2.0:assertion}Attribute'):
+        if (saml2attribute.get('Name') == 'https://aws.amazon.com/SAML/Attributes/Role'):
+            for saml2attributevalue in saml2attribute.iter('{urn:oasis:names:tc:SAML:2.0:assertion}AttributeValue'):
+                awsroles.append(saml2attributevalue.text)
     
+    allroles = []
+    saml_provider = []
+    for awsrole in awsroles:
+        # The role and provider ARNs can come in either order, so pick them by type.
+        chunks = [chunk.strip() for chunk in (awsrole or '').split(',')]
+        role_arn = next((c for c in chunks if ':role/' in c), None)
+        provider_arn = next((c for c in chunks if ':saml-provider/' in c), None)
+        if role_arn and provider_arn:
+            allroles.append(role_arn)
+            saml_provider.append(provider_arn)
+        else:
+            logging.warning("Ignoring unrecognised role entry in SAML: %s", awsrole)
+    if len(allroles) == 0:
+        print(Fore.RED + "No AWS roles available for this application.")
+        print(Style.RESET_ALL)
+        return 'q', None
     printline()
     print(Fore.GREEN)
     print("Select a role to login. Choose one role at a time. This")
@@ -198,9 +206,10 @@ def choose_role(encoded_saml, appkey):
     principle = saml_provider[selection-1]
     
     print('You Chose : ', role)
-    print('Your SAML Provider : ', principle)
-        
+    logging.info('Your SAML Provider : %s', principle)
+
     awsinputs = AwsInputs(role, principle, encoded_saml)
+
     if (len(allroles) == 1):
         return 'one_role_quit', awsinputs
     return 'go', awsinputs

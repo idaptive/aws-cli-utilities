@@ -14,27 +14,36 @@
 
 import sys
 import platform
-if (platform.system() == 'Windows'):
+if platform.system() == 'Windows':
     import msvcrt
 import logging
 
 shouldExit = False
 
-def readInput( caption, queue):
-    sys.stdout.write('%s :'%caption)
+def readInput(caption, queue):
+    sys.stdout.write('%s :' % caption)
     sys.stdout.flush()
     input = ''
+
+    if platform.system() != 'Windows':
+        # On macOS / Linux use a simple blocking readline instead of msvcrt
+        line = sys.stdin.readline()
+        input = line.rstrip('\n')
+        queue.put(input)
+        return True
+
+    # Windows: non-blocking character-by-character read via msvcrt
     while True:
         if msvcrt.kbhit():
             byte_arr = msvcrt.getche()
-            if ord(byte_arr) == 13: # enter_key
+            if ord(byte_arr) == 13:   # Enter key
                 break
-            elif ord(byte_arr) >= 32: #space_char
-                input += "".join(map(chr,byte_arr))
-        global shoudExit
-        if shouldExit == True :
+            elif ord(byte_arr) >= 32: # Printable character
+                input += "".join(map(chr, byte_arr))
+        global shouldExit
+        if shouldExit:
             logging.info("User used the URL. No need for password input")
             return False
-        
+
     queue.put(input)
     return True
