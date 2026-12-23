@@ -16,11 +16,12 @@ import logging
 
 class Environment(object):
 
-    def __init__(self, name, endpoint, certpath, debug):
+    def __init__(self, name, endpoint, certpath, debug, tenant_provided=True):
         self.name = name
         self.endpoint = endpoint
         self.certpath = certpath
         self.debug = debug
+        self.tenant_provided = tenant_provided
         self.applications = []
         
         
@@ -43,6 +44,9 @@ class Environment(object):
     
     def get_debug(self):
         return self.debug
+
+    def is_tenant_provided(self):
+        return self.tenant_provided
     
     def get_apps_properties(self):
         return self.apps_properties

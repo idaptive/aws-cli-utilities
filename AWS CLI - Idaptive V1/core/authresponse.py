@@ -47,7 +47,11 @@ class AuthResponse(object):
     
     def get_challenges(self):
         json_resp = json.loads(self.response.text)
-        return json_resp['Result']['Challenges']
+        challenges = json_resp.get('Result', {}).get('Challenges')
+        if challenges is None:
+            logging.warning("No 'Challenges' in response Result. Full response: %s", json_resp)
+            return []
+        return challenges
 
     def get_tenantid(self):
         json_resp = json.loads(self.response.text)

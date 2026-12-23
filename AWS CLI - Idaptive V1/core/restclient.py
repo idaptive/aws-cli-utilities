@@ -26,17 +26,18 @@ def call_rest_post(endpoint, method, body, headers, certpath, proxy, debug):
     if 'cache-control' not in headers:
         headers['cache-control'] = "no-cache"
 
-    if 'User-Agent' not in headers:
-        headers['User-Agent'] = "CyberArkIdentity-AWS-Cli"
+    headers['User-Agent'] = "CyberArkIdentity-AWS-Cli"
+    # headers['User-Agent'] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
 
     logging.info("Calling " + endpoint + " with headers : " + str(headers))
     if (debug):
         logging.info("Request : " + str(body))
-    
+    logging.info("Headers: " + str(headers))
     try :
         response = requests.post(endpoint, headers=headers, verify=certpath, proxies=proxy, data=body)
     except Exception as e :
         logging.exception('Error in calling ' + endpoint + ' - ')
+        logging.info("Exception : " + str(e))
         print(Fore.RED + 'Error in calling ' + endpoint + ' - Please refer logs. ')
         print(Style.RESET_ALL)
         sys.exit(0)

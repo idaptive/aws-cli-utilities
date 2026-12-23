@@ -13,87 +13,148 @@
 # limitations under the License.
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from os.path import expanduser
 import configparser
 import sys
 import logging
 import base64
-import re
 import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
 
-EUSC_DEFAULT_REGION = 'eusc-de-east-1'
-_EUSC_ACS_REGION_RE = re.compile(r'https?://([a-z0-9-]+)\.signin\.amazonaws-eusc\.eu\b', re.IGNORECASE)
+# ---------------------------------------------------------------------------
+# AWS Partition → STS endpoint + default region mapping
+# Add new partitions here as needed.
+# ---------------------------------------------------------------------------
+#
+# endpoint_url None -> boto3 resolves the endpoint from the region.
+# Otherwise {region} is filled in, so -region also selects the endpoint.
+# region_prefix is how the region names of that partition start (None for standard AWS).
+PARTITION_CONFIG = {
+    'aws': {
+        'endpoint_url': None,                                          # boto3 resolves automatically
+        'default_region': 'us-east-1',
+        'region_prefix': None,
+    },
+    'aws-cn': {
+        'endpoint_url': 'https://sts.{region}.amazonaws.com.cn',
+        'default_region': 'cn-north-1',
+        'region_prefix': 'cn-',
+    },
+    'aws-us-gov': {
+        'endpoint_url': None,                                          # boto3 resolves GovCloud automatically
+        'default_region': 'us-gov-west-1',
+        'region_prefix': 'us-gov-',
+    },
+    'aws-eusc': {
+        # botocore knows this partition natively (dnsSuffix = "amazonaws.eu").
+        # Let boto3 resolve the correct endpoint automatically.
+        'endpoint_url': None,
+        'default_region': 'eusc-de-east-1',
+        'region_prefix': 'eusc-',
+    },
+    'aws-iso': {
+        'endpoint_url': 'https://sts.{region}.c2s.ic.gov',
+        'default_region': 'us-iso-east-1',
+        'region_prefix': 'us-iso-',
+    },
+    'aws-iso-b': {
+        'endpoint_url': 'https://sts.{region}.sc2s.sgov.gov',
+        'default_region': 'us-isob-east-1',
+        'region_prefix': 'us-isob-',
+    },
+    'aws-iso-e': {
+        'endpoint_url': 'https://sts.{region}.cloud.adc-e.uk',
+        'default_region': 'eu-isoe-west-1',
+        'region_prefix': 'eu-isoe-',
+    },
+    'aws-iso-f': {
+        'endpoint_url': 'https://sts.{region}.csp.hci.ic.gov',
+        'default_region': 'us-isof-east-1',
+        'region_prefix': 'us-isof-',
+    },
+}
 
+# AWS sign-in host (where the SAML response is addressed) -> partition.
+# The ISO partitions are not listed, so no mismatch check is done for them.
+_SIGNIN_HOSTS = {
+    'signin.aws.amazon.com': 'aws',
+    'signin.amazonaws.cn': 'aws-cn',
+    'signin.amazonaws-us-gov.com': 'aws-us-gov',
+    'signin.amazonaws-eusc.eu': 'aws-eusc',
+    'signin.amazonaws.eu': 'aws-eusc',
+}
 
-def _extract_eusc_region_from_saml(encoded_saml):
-    if not encoded_saml:
-        return None
+def get_partition(role_arn):
+    """Extract partition from a role ARN.
+    ARN format: arn:<partition>:<service>:<region>:<account>:<resource>
+    Returns 'aws' as default if ARN is malformed.
+    """
     try:
-        decoded_saml = base64.b64decode(encoded_saml)
-        root = ET.fromstring(decoded_saml)
-        candidates = [root.get('Destination') or '']
-        for elem in root.iter('{urn:oasis:names:tc:SAML:2.0:assertion}SubjectConfirmationData'):
-            if elem.get('Recipient'):
-                candidates.append(elem.get('Recipient'))
-        for url in candidates:
-            match = _EUSC_ACS_REGION_RE.search(url)
-            if match:
-                return match.group(1).lower()
-            if 'amazonaws-eusc.eu' in url.lower() or 'amazonaws.eu' in url.lower():
-                return EUSC_DEFAULT_REGION
+        return role_arn.split(':')[1]
+    except (IndexError, AttributeError):
+        logging.warning("Could not determine partition from role ARN: " + str(role_arn))
+        return 'aws'
+
+def get_signin_partition(saml):
+    """Partition of the AWS sign-in URL the SAML response was issued for, or None if unknown."""
+    try:
+        root = ET.fromstring(base64.b64decode(saml))
+        urls = [root.get('Destination')]
+        urls += [e.get('Recipient') for e in
+                 root.iter('{urn:oasis:names:tc:SAML:2.0:assertion}SubjectConfirmationData')]
+        for url in urls:
+            host = urlparse(url or '').hostname or ''
+            for signin_host, partition in _SIGNIN_HOSTS.items():
+                if host == signin_host or host.endswith('.' + signin_host):
+                    return partition
     except Exception:
-        pass
+        logging.warning("Could not read the sign-in URL from the SAML response", exc_info=True)
     return None
 
+def _region_in_partition(config, region):
+    if config['region_prefix']:
+        return region.startswith(config['region_prefix'])
+    # Standard AWS: any region that does not belong to another partition.
+    return not any(region.startswith(other['region_prefix'])
+                   for other in PARTITION_CONFIG.values() if other['region_prefix'])
 
-def _resolve_eusc_parameters(role, principle, region, saml=None):
-    saml_eusc_region = _extract_eusc_region_from_saml(saml)
-    is_eusc = (
-        ':aws-eusc:' in (role or '')
-        or ':aws-eusc:' in (principle or '')
-        or (region or '').lower().startswith('eusc-')
-        or saml_eusc_region is not None
-    )
-    if not is_eusc:
-        return role, principle, region, None
-
-    if role and role.startswith('arn:aws:iam::'):
-        role = 'arn:aws-eusc:iam::' + role[len('arn:aws:iam::'):]
-    if principle and principle.startswith('arn:aws:iam::'):
-        principle = 'arn:aws-eusc:iam::' + principle[len('arn:aws:iam::'):]
-
-    if region and region.lower().startswith('eusc-'):
-        effective_region = region.lower()
-    else:
-        effective_region = saml_eusc_region or EUSC_DEFAULT_REGION
-
-    endpoint_url = 'https://sts.{}.amazonaws.eu'.format(effective_region)
-    return role, principle, effective_region, endpoint_url
-
-
-def _sts_client_for_region(region, endpoint_url=None):
-    """Return a boto3 STS client pinned to *region* (and explicit *endpoint_url* when needed).
-
-    For AWS European Sovereign Cloud (aws-eusc), explicitly targeting
-    https://sts.<region>.amazonaws.eu (e.g. https://sts.eusc-de-east-1.amazonaws.eu)
-    ensures AssumeRoleWithSAML reaches the EUSC STS endpoint even on older
-    botocore releases that predate the aws-eusc partition definition.
+def get_sts_client(role_arn, region=None):
+    """Build a boto3 STS client for the correct partition.
+    Uses PARTITION_CONFIG to pick the right endpoint and default region.
+    Returns (client, effective_region).
     """
-    if endpoint_url:
-        logging.info('Creating STS client for region: %s (endpoint_url=%s)', region, endpoint_url)
-        return boto3.client('sts', region_name=region, endpoint_url=endpoint_url)
-    logging.info('Creating STS client for region: %s', region)
-    return boto3.client('sts', region_name=region)
+    partition = get_partition(role_arn)
+    config = PARTITION_CONFIG.get(partition)
 
+    if config is None:
+        print("WARNING: Unknown partition '{}' in role ARN. Falling back to standard AWS.".format(partition))
+        logging.warning("Unknown partition: " + partition)
+        config = PARTITION_CONFIG['aws']
+
+    if region and not _region_in_partition(config, region.lower()):
+        print("WARNING: Region '{}' is not in partition '{}'. Using {} instead.".format(
+            region, partition, config['default_region']))
+        logging.warning("Region %s is not in partition %s", region, partition)
+        region = None
+
+    effective_region = region.lower() if region else config['default_region']
+
+    client_kwargs = {'region_name': effective_region}
+    if config['endpoint_url']:
+        client_kwargs['endpoint_url'] = config['endpoint_url'].format(region=effective_region)
+
+    client = boto3.client('sts', **client_kwargs)
+    logging.info("Partition: %s | Region: %s | Endpoint: %s", partition, effective_region, client.meta.endpoint_url)
+
+    return client, effective_region
 
 def write_cred(cred, count, display_name, region, role):
     home = expanduser("~")
-    print('home = ' + home)
     cred_file = home + "/.aws/credentials"
     config = configparser.RawConfigParser()
     config.read(cred_file)
-    print("Display Name : " + display_name)
+    logging.info("Display Name : " + display_name)
     rolesplit = role.split('/')
     profile_name = rolesplit[1] + '_profile'
     section = profile_name 
@@ -117,13 +178,39 @@ def write_cred(cred, count, display_name, region, role):
     
 
 def assume_role_with_saml(role, principle, saml, count, display_name, region, duration=3600):
-    role, principle, effective_region, endpoint_url = _resolve_eusc_parameters(role, principle, region, saml)
-    stsclient = _sts_client_for_region(effective_region, endpoint_url=endpoint_url)
+    # region=None means auto-detect from partition; a real value means user overrode it.
+    stsclient, effective_region = get_sts_client(role, region)
+    signin_partition = get_signin_partition(saml)
+    if signin_partition and signin_partition != get_partition(role):
+        print("\nWARNING: This application signs in to the '{}' partition, but the selected role "
+              "belongs to '{}'.".format(signin_partition, get_partition(role)))
+        print("AWS is likely to reject it. Ask your administrator to check the application's role and "
+              "provider ARNs.\n")
+        logging.warning("Partition mismatch: sign-in %s, role %s", signin_partition, role)
     try:
-        cred = stsclient.assume_role_with_saml(RoleArn=role, PrincipalArn=principle, SAMLAssertion=saml, DurationSeconds=duration)
+        cred = stsclient.assume_role_with_saml(
+            RoleArn=role,
+            PrincipalArn=principle,
+            SAMLAssertion=saml,
+            DurationSeconds=duration
+        )
+    except EndpointConnectionError as e:
+        partition = get_partition(role)
+        print("\nERROR: Could not reach the AWS STS endpoint for partition '{}':".format(partition))
+        print("  Endpoint : {}".format(stsclient.meta.endpoint_url))
+        print("  Detail   : {}".format(str(e)))
+        print("\nThis usually means one of:")
+        print("  1. Your machine is not connected to a network that can reach this AWS partition.")
+        print("  2. A proxy or firewall is blocking the connection.")
+        if partition == 'aws-eusc':
+            print("  3. The AWS European Sovereign Cloud (aws-eusc) is only accessible from")
+            print("     within the EU Sovereign Cloud network or through approved connectivity.")
+        logging.error("EndpointConnectionError for partition %s: %s", partition, str(e))
+        return False
     except ClientError as e:
         print("Access Denied. Please check.. " + str(e))
         logging.info(str(e))
         return False
     write_cred(cred, count, display_name, effective_region, role)
     return True
+    
